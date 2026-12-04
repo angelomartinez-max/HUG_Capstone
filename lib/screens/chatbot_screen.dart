@@ -1,6 +1,12 @@
 // Hug - Chatbot screen ("Chat with Pat")
 // Opened by the big star button in the bottom bar.
 import '../services/chatbot_service.dart';
+import '../services/screening_service.dart';
+
+import 'dart:async';
+
+import 'package:supabase_flutter/supabase_flutter.dart';
+
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 
 import 'dart:math';
@@ -22,7 +28,11 @@ class ChatMessage {
 }
 
 class ChatbotScreen extends StatefulWidget {
-  const ChatbotScreen({super.key});
+  // null = the student opened the chat manually.
+  // Has text = the watch trigger opened the chat (hidden context for Pat).
+  final String? triggerContext;
+
+  const ChatbotScreen({super.key, this.triggerContext});
 
   @override
   State<ChatbotScreen> createState() => _ChatbotScreenState();
@@ -47,6 +57,31 @@ class _ChatbotScreenState extends State<ChatbotScreen> {
   // true = the text box has something in it (turns the send button on)
   bool hasText = false;
 
+  // true = Pat decided the student should see the questionnaire button
+  final ScreeningService screeningService = ScreeningService();
+  final String? ownerId = Supabase.instance.client.auth.currentUser?.id;
+  StreamSubscription<AuthState>? authSubscription;
+  List<Map<String, dynamic>> activeSessions = [];
+  Map<String, dynamic>? screening;
+  int? selectedAnswer;
+  bool openingScreening = false;
+  bool checking = true;
+  bool checkFailed = false;
+  bool accountChanged = false;
+  bool get validOwner =>
+      mounted &&
+      !accountChanged &&
+      ownerId != null &&
+      Supabase.instance.client.auth.currentUser?.id == ownerId;
+  bool get chatLocked =>
+      checking ||
+      checkFailed ||
+      accountChanged ||
+      activeSessions.isNotEmpty ||
+      screening != null;
+  bool get showScreeningButton =>
+      activeSessions.isNotEmpty && screening == null;
+
   // Speech-to-text
   final stt.SpeechToText speech = stt.SpeechToText();
 
@@ -65,22 +100,112 @@ class _ChatbotScreenState extends State<ChatbotScreen> {
   static const Color kBackground = Color(0xFFF4F4F4);
 
   // ---------------------------------------------------
+  // START (trigger)
+  // ---------------------------------------------------
+  @override
+  void initState() {
+    super.initState();
+    authSubscription = Supabase.instance.client.auth.onAuthStateChange.listen((
+      event,
+    ) {
+      if (!mounted || event.session?.user.id == ownerId) return;
+      acceptSpeechResults = false;
+      speech.cancel();
+      chatbotService.clearHistory();
+      messageController.clear();
+      setState(() {
+        accountChanged = true;
+        messages.clear();
+        activeSessions = [];
+        screening = null;
+        selectedAnswer = null;
+      });
+    });
+    initializeChat();
+  }
+
+  Future<void> initializeChat() async {
+    await refreshScreenings();
+    if (!validOwner || chatLocked) return;
+    final ctx = widget.triggerContext;
+    if (ctx != null && ctx.trim().isNotEmpty) {
+      chatbotService.setHiddenContext(ctx);
+      await startTriggeredChat();
+    }
+  }
+
+  Future<void> refreshScreenings() async {
+    if (!validOwner) return;
+    setState(() {
+      checking = true;
+      checkFailed = false;
+    });
+    try {
+      final ping = await screeningService.ping();
+      if (!validOwner) return;
+      final sessions = ping['test_access'] == true
+          ? await screeningService.getActiveSessions()
+          : <Map<String, dynamic>>[];
+      if (!validOwner) return;
+      setState(() {
+        activeSessions = sessions;
+        checking = false;
+      });
+      if (sessions.isNotEmpty &&
+          sessions.first['status'] != 'pending' &&
+          screening == null) {
+        await openScreening();
+      }
+    } catch (_) {
+      if (validOwner) {
+        setState(() {
+          checking = false;
+          checkFailed = true;
+        });
+      }
+    }
+  }
+
+  // Pat asks the first question when the watch trigger opened the chat
+  Future<void> startTriggeredChat() async {
+    setState(() {
+      isWaiting = true;
+    });
+
+    String reply;
+    try {
+      final ChatReply result = await chatbotService.getOpeningQuestion();
+      reply = result.reply;
+    } catch (error) {
+      debugPrint('Pat opening error: $error');
+      // Only used when Pat cannot be reached (no internet or server error).
+      reply = 'Hi, it\'s Pat. Just checking in. How are you feeling today?';
+    }
+
+    if (!validOwner) return;
+
+    setState(() {
+      messages.add(ChatMessage(text: reply, fromUser: false));
+      isWaiting = false;
+    });
+    await refreshScreenings();
+    scrollToBottom();
+  }
+
+  // ---------------------------------------------------
   // CHATBOT (BACKEND)
   // ---------------------------------------------------
-  // Sends the user's message to the chatbot and returns Pat's answer.
-  // Right now it only waits a moment and returns a fixed placeholder text.
-  // Replace the body with your real backend / AI call.
-  Future<String> getPatReply(String userMessage) async {
+  // Sends the user's message to the chatbot and returns Pat's answer
+  // together with the decision label.
+  Future<ChatReply> getPatReply(String userMessage) async {
     return await chatbotService.getReply(userMessage);
   }
 
   // ---------------------------------------------------
   // ACTIONS
   // ---------------------------------------------------
-  // Sends a message (typed text or a quick reply button)
-
   Future<void> toggleListening() async {
-    if (isWaiting || micBusy) return;
+    if (chatLocked || isWaiting || micBusy) return;
 
     micBusy = true;
 
@@ -135,24 +260,22 @@ class _ChatbotScreenState extends State<ChatbotScreen> {
 
       await speech.listen(
         onResult: (result) {
-          if (!mounted || !acceptSpeechResults || isWaiting) {
+          if (!mounted || !acceptSpeechResults || isWaiting || chatLocked) {
             return;
           }
 
           String recognizedText = result.recognizedWords;
 
           if (recognizedText.length > maxMessageLength) {
-            recognizedText =
-                recognizedText.substring(0, maxMessageLength);
+            recognizedText = recognizedText.substring(0, maxMessageLength);
           }
 
           setState(() {
             messageController.text = recognizedText;
 
-            messageController.selection =
-                TextSelection.collapsed(
-                  offset: recognizedText.length,
-                );
+            messageController.selection = TextSelection.collapsed(
+              offset: recognizedText.length,
+            );
 
             hasText = recognizedText.trim().isNotEmpty;
           });
@@ -173,21 +296,19 @@ class _ChatbotScreenState extends State<ChatbotScreen> {
       });
 
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Unable to start voice recognition.'),
-        ),
+        const SnackBar(content: Text('Unable to start voice recognition.')),
       );
     } finally {
       micBusy = false;
     }
   }
 
-
+  // Sends a message (typed text or a quick reply button)
   Future<void> sendMessage(String text) async {
     final String message = text.trim();
 
     // Do nothing for empty text, or while Pat is still answering
-    if (message.isEmpty || isWaiting) return;
+    if (message.isEmpty || isWaiting || chatLocked) return;
 
     acceptSpeechResults = false;
 
@@ -195,7 +316,7 @@ class _ChatbotScreenState extends State<ChatbotScreen> {
       await speech.stop();
     }
 
-    if (!mounted || isWaiting) return;
+    if (!validOwner || isWaiting || chatLocked) return;
 
     isListening = false;
 
@@ -207,24 +328,228 @@ class _ChatbotScreenState extends State<ChatbotScreen> {
     });
     scrollToBottom();
 
-    String reply;
+    ChatReply result;
 
     try {
-      reply = await getPatReply(message);
+      result = await getPatReply(message);
     } catch (error) {
-        debugPrint('Pat chatbot error: $error');
-        reply = 'Sorry, I am having trouble connecting right now. '
-        'Please try again in a moment.';
-}
+      debugPrint('Pat chatbot error: $error');
+      // When Pat cannot be reached, no decision is made.
+      result = const ChatReply(
+        reply:
+            'Sorry, I am having trouble connecting right now. '
+            'Please try again in a moment.',
+        outcome: ChatOutcome.continueChat,
+      );
+    }
 
     // The screen may be closed while we waited
-    if (!mounted) return;
+    if (!validOwner) return;
 
     setState(() {
-      messages.add(ChatMessage(text: reply, fromUser: false));
+      messages.add(ChatMessage(text: result.reply, fromUser: false));
       isWaiting = false;
     });
+    await refreshScreenings();
     scrollToBottom();
+  }
+
+  Future<void> openScreening() async {
+    if (!validOwner || openingScreening || activeSessions.isEmpty) return;
+    setState(() => openingScreening = true);
+    try {
+      final data = await screeningService.resumeScreening(
+        activeSessions.first['screening_id'] as String,
+      );
+      if (!validOwner) return;
+      setState(() {
+        screening = data;
+        selectedAnswer = null;
+      });
+      scrollToBottom();
+    } catch (_) {
+      if (validOwner) showScreeningError();
+    } finally {
+      if (validOwner) setState(() => openingScreening = false);
+    }
+  }
+
+  void showScreeningError() {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Unable to update your check-in. Please try again.'),
+      ),
+    );
+  }
+
+  List<Map<String, dynamic>> get questions =>
+      List<Map<String, dynamic>>.from(screening?['questions'] as List? ?? []);
+  Map<String, dynamic>? get currentQuestion {
+    final next = screening?['next_question'];
+    for (final q in questions) {
+      if (q['question_number'] == next) return q;
+    }
+    return null;
+  }
+
+  Future<void> advanceScreening() async {
+    if (!validOwner || openingScreening || screening == null) return;
+    final id = screening!['screening_id'] as String;
+    final q = currentQuestion;
+    final answer = selectedAnswer;
+    if (screening!['ready_to_complete'] != true &&
+        (q == null || answer == null)) {
+      return;
+    }
+    setState(() => openingScreening = true);
+    try {
+      if (q != null && screening!['ready_to_complete'] != true) {
+        final saved = await screeningService.saveAnswer(
+          screeningId: id,
+          questionId: q['question_id'] as String,
+          answerValue: answer!,
+        );
+        if (!validOwner) return;
+        final updated = await screeningService.resumeScreening(id);
+        if (!validOwner) return;
+        setState(() {
+          screening = updated;
+          selectedAnswer = null;
+        });
+        if (saved['safety_flag'] == true) {
+          setState(
+            () => messages.add(
+              const ChatMessage(
+                text: 'If you might hurt yourself or are in immediate danger, call 911 or go to the nearest emergency department. Reach out to someone you trust or a counselor.',
+                fromUser: false,
+              ),
+            ),
+          );
+        }
+      }
+      if (screening!['ready_to_complete'] == true) {
+        await screeningService.completeScreening(id);
+        if (!validOwner) return;
+        setState(() {
+          screening = null;
+          selectedAnswer = null;
+          messages.add(
+            const ChatMessage(
+              text: 'Your check-in has been saved.',
+              fromUser: false,
+            ),
+          );
+        });
+        await refreshScreenings();
+      }
+    } catch (_) {
+      if (validOwner) showScreeningError();
+    } finally {
+      if (validOwner) setState(() => openingScreening = false);
+      scrollToBottom();
+    }
+  }
+
+  Widget buildScreeningCard() {
+    final q = currentQuestion;
+    final meta = screening!['questionnaire'] as Map;
+    final ready = screening!['ready_to_complete'] == true;
+    final number = (q?['question_number'] as int?) ?? questions.length;
+    final options = (q?['answer_options'] as List?) ?? [];
+    return Card(
+      color: Colors.white,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Text(
+                  '${meta['code']}',
+                  style: const TextStyle(
+                    color: kCoral,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const Spacer(),
+                Text('Question $number of ${questions.length}'),
+              ],
+            ),
+            const SizedBox(height: 12),
+            LinearProgressIndicator(
+              value: questions.isEmpty ? 0 : number / questions.length,
+              color: kCoral,
+            ),
+            const SizedBox(height: 12),
+            Text('${meta['instructions'] ?? ''}'),
+            const SizedBox(height: 12),
+            if (q != null)
+              Text(
+                '${q['question_text']}',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+            for (final option in options)
+              InkWell(
+                onTap: openingScreening
+                    ? null
+                    : () => setState(
+                        () => selectedAnswer = option['value'] as int,
+                      ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  child: Row(
+                    children: [
+                      Icon(
+                        selectedAnswer == option['value']
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_unchecked,
+                        color: kCoral,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          '${option['label'] ?? option['text'] ?? option['value']}',
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            if (ready) const Text('Your answers are saved. Submit to finish.'),
+            if (screening!['safety_flag'] == true ||
+                (meta['code'] == 'PHQ-9' &&
+                    number == 9 &&
+                    (selectedAnswer ?? 0) > 0))
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 12),
+                child: Text(
+                  'If you might hurt yourself or are in immediate danger, call 911 or go to the nearest emergency department. Reach out to someone you trust or a counselor. You do not need to finish this check-in to get help.',
+                ),
+              ),
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: kCoral,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed:
+                    openingScreening || (!ready && selectedAnswer == null)
+                    ? null
+                    : advanceScreening,
+                child: Text(
+                  ready || number == questions.length
+                      ? 'Submit check-in'
+                      : 'Next question',
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   // Scrolls the list down to the newest message
@@ -240,23 +565,26 @@ class _ChatbotScreenState extends State<ChatbotScreen> {
     });
   }
 
-@override
-void dispose() {
-  acceptSpeechResults = false;
-  speech.cancel();
-  chatbotService.clearHistory();
-  messageController.dispose();
-  scrollController.dispose();
-  super.dispose();
-}
+  @override
+  void dispose() {
+    authSubscription?.cancel();
+    acceptSpeechResults = false;
+    speech.cancel();
+    chatbotService.clearHistory();
+    messageController.dispose();
+    scrollController.dispose();
+    super.dispose();
+  }
 
   // ---------------------------------------------------
   // SCREEN
   // ---------------------------------------------------
   @override
   Widget build(BuildContext context) {
-    // The start screen (mascot + greeting) shows until the first message
-    final bool isEmpty = messages.isEmpty;
+    // The start screen (mascot + greeting) shows until the first message.
+    // When the trigger opened the chat, show the start view only until
+    // Pat's first question arrives (the typing bubble shows instead).
+    final bool isEmpty = messages.isEmpty && !isWaiting && !chatLocked;
 
     return Scaffold(
       backgroundColor: kBackground,
@@ -267,6 +595,21 @@ void dispose() {
             Expanded(child: isEmpty ? buildStartView() : buildMessageList()),
             // Quick replies only show before the chat starts
             if (isEmpty) buildQuickReplies(),
+            // Shows only when Pat decided the student should do the check-in
+            if (checking) const LinearProgressIndicator(),
+            if (checkFailed)
+              TextButton(
+                onPressed: refreshScreenings,
+                child: const Text('Retry check-in status'),
+              ),
+            if (chatLocked)
+              const Padding(
+                padding: EdgeInsets.all(8),
+                child: Text(
+                  'For urgent help, call 911 or contact a trusted person. You may leave this screen at any time.',
+                  textAlign: TextAlign.center,
+                ),
+              ),
             buildInputBar(),
             buildDisclaimer(),
           ],
@@ -316,11 +659,14 @@ void dispose() {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const SizedBox(
-              width: 150,
-              height: 150,
-              child: CustomPaint(painter: PatMascotPainter()),
-            ),
+            SizedBox(
+             width: 150,
+             height: 150,
+              child: Image.asset(
+              'assets/images/hug_logo.png',
+              fit: BoxFit.contain,
+             ),
+              ),
             const SizedBox(height: 14),
             const Text(
               'How can I assist\nyou today?',
@@ -345,13 +691,21 @@ void dispose() {
   // ---------------------------------------------------
   Widget buildMessageList() {
     // One extra row at the end for "Pat is typing..." while waiting
-    final int count = messages.length + (isWaiting ? 1 : 0);
+    final int count =
+        messages.length +
+        (isWaiting ? 1 : 0) +
+        ((showScreeningButton || screening != null) ? 1 : 0);
 
     return ListView.builder(
       controller: scrollController,
       padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
       itemCount: count,
       itemBuilder: (BuildContext context, int index) {
+        if (index >= messages.length + (isWaiting ? 1 : 0)) {
+          return screening != null
+              ? buildScreeningCard()
+              : buildScreeningButton();
+        }
         if (index == messages.length) {
           return buildBubble('Pat is typing...', fromUser: false, faded: true);
         }
@@ -445,6 +799,35 @@ void dispose() {
   }
 
   // ---------------------------------------------------
+  // SCREENING BUTTON: shown when Pat decides to offer the questionnaire
+  // ---------------------------------------------------
+  Widget buildScreeningButton() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+      child: GestureDetector(
+        onTap: openingScreening || isWaiting ? null : openScreening,
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          decoration: BoxDecoration(
+            color: kCoral,
+            borderRadius: BorderRadius.circular(24),
+          ),
+          child: const Text(
+            'Start Mental Well-Being Check-In',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+              color: Colors.white,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------
   // INPUT BAR: mic, text box and send button
   // ---------------------------------------------------
   Widget buildInputBar() {
@@ -467,10 +850,8 @@ void dispose() {
           children: [
             // Mic button
             IconButton(
-              onPressed: isWaiting ? null : toggleListening,
-              tooltip: isListening
-                  ? 'Stop listening'
-                  : 'Start voice input',
+              onPressed: isWaiting || chatLocked ? null : toggleListening,
+              tooltip: isListening ? 'Stop listening' : 'Start voice input',
               icon: Icon(
                 isListening ? Icons.mic : Icons.mic_none,
                 color: isListening ? Colors.red : kCoral,
@@ -482,6 +863,7 @@ void dispose() {
             Expanded(
               child: TextField(
                 controller: messageController,
+                enabled: !chatLocked && !isWaiting,
                 cursorColor: kCoral,
                 minLines: 1,
                 maxLines: 4,
@@ -516,7 +898,7 @@ void dispose() {
                 height: 44,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: (hasText && !isWaiting)
+                  color: (hasText && !isWaiting && !chatLocked)
                       ? kCoral
                       : kCoral.withValues(alpha: 0.5),
                 ),
@@ -532,16 +914,128 @@ void dispose() {
   // ---------------------------------------------------
   // SMALL NOTE UNDER THE INPUT BAR
   // ---------------------------------------------------
+  Future<void> showSupportDialog() async {
+    final withdraw = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Support and Assistance'),
+        content: const SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('You do not need to finish your check-in to seek help.'),
+              SizedBox(height: 16),
+              Text('Emergency assistance', style: TextStyle(fontWeight: FontWeight.bold)),
+              Text('If you might hurt yourself or are in immediate danger, call 911 or go to the nearest emergency department. Reach out to someone you trust.'),
+              SizedBox(height: 16),
+              Text('Contact OCPS', style: TextStyle(fontWeight: FontWeight.bold)),
+              Text('You can visit your campus OCPS office for counseling support. Contact details are pending verification.'),
+              SizedBox(height: 16),
+              Text('Participation in check-ins is voluntary.'),
+            ],
+          ),
+        ),
+        actions: [
+          if (validOwner && activeSessions.isNotEmpty && !openingScreening && !checking && !isWaiting)
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Withdraw from check-in'),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+    if (withdraw == true && validOwner) await withdrawCheckIns();
+  }
+
+  Future<void> withdrawCheckIns() async {
+    if (!validOwner || openingScreening || checking || isWaiting) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Withdraw from check-ins?'),
+        content: const Text(
+          'This will close all your unfinished check-ins without submitting them. '
+          'Previously saved answers are not deleted. You can still seek support.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Go back'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Confirm withdrawal'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !validOwner || openingScreening || checking || isWaiting) return;
+    setState(() => openingScreening = true);
+    bool failed = false;
+    try {
+      final sessions = await screeningService.getActiveSessions();
+      if (!validOwner) return;
+      for (final session in sessions) {
+        if (!validOwner) return;
+        await screeningService.declineScreening(session['screening_id'] as String);
+      }
+    } catch (_) {
+      failed = true;
+    } finally {
+      if (validOwner) {
+        setState(() {
+          screening = null;
+          selectedAnswer = null;
+          openingScreening = false;
+          checking = true;
+        });
+        await refreshScreenings();
+        if (validOwner) {
+          if (failed || checkFailed || activeSessions.isNotEmpty) {
+            showScreeningError();
+          } else {
+            setState(() {
+              messages.add(const ChatMessage(
+                text: 'Your unfinished check-ins have been closed. You can still seek support.',
+                fromUser: false,
+              ));
+            });
+            scrollToBottom();
+          }
+        }
+      }
+    }
+  }
+
   Widget buildDisclaimer() {
-    return const Padding(
-      padding: EdgeInsets.fromLTRB(24, 10, 24, 14),
-      child: Text(
-        "Pat doesn't replace professional care. In a crisis, get immediate support.",
-        textAlign: TextAlign.center,
-        style: TextStyle(fontSize: 9, color: Colors.black54),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 4, 24, 8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text(
+            "Pat doesn't replace professional care.",
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 9, color: Colors.black54),
+          ),
+          TextButton(
+            onPressed: showSupportDialog,
+            child: const Text(
+              'In a crisis, get immediate support.',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: kCoral, decoration: TextDecoration.underline),
+            ),
+          ),
+        ],
       ),
     );
   }
+
 }
 
 // =====================================================
