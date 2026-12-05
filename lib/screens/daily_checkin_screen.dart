@@ -1,26 +1,208 @@
-// Hug - Daily Check In pop up
-// Opens on top of the dashboard (the dashboard stays visible but blurred).
-// Put this file in the same folder as dashboard_screen.dart
+// Hug - Daily Check In popup
 
 import 'dart:ui' show ImageFilter;
 
 import 'package:material_ui/material_ui.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../constants/colors.dart';
+import '../services/mood_service.dart';
 import 'dashboard_screen.dart' show WellnessRingPainter;
+import 'manual_screening.dart';
+import 'screening_screen.dart';
 
-// ---------------------------------------------------
-// Call this from the dashboard to show the pop up.
-// It returns the chosen emotion ("Calm", "Okay", "Tired", "Stressed")
-// or null if the user closed the pop up without saving.
-// ---------------------------------------------------
+// Moods that require screening.
+
+const Set<String> kScreeningMoods = {'Anxious', 'Sad', 'Stressed'};
+
+bool _checkInFlowActive = false;
+
+// =====================================================
+// CHECK-IN RESULT MODEL
+// =====================================================
+
+class DailyCheckInResult {
+  final String checkInId;
+  final String mood;
+
+  const DailyCheckInResult({required this.checkInId, required this.mood});
+}
+
+// =====================================================
+// DAILY CHECK-IN FLOW
+// =====================================================
+
 Future<String?> showDailyCheckIn(
   BuildContext context, {
-  required int wellnessScore,
+  required int? wellnessScore,
+}) async {
+  if (_checkInFlowActive) return null;
+
+  _checkInFlowActive = true;
+
+  final String? accountId = Supabase.instance.client.auth.currentUser?.id;
+
+  try {
+    if (accountId == null) {
+      throw Exception('Not logged in');
+    }
+
+    // 1. Check four-hour cooldown.
+
+    final Duration left = await MoodService.remainingCooldown();
+
+    if (!context.mounted) return null;
+
+    if (Supabase.instance.client.auth.currentUser?.id != accountId) {
+      return null;
+    }
+
+    if (left > Duration.zero) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'You can check in again in '
+            '${MoodService.formatRemaining(left)}.',
+          ),
+          duration: const Duration(seconds: 4),
+        ),
+      );
+
+      return null;
+    }
+
+    // 2. Open daily check-in popup.
+
+    final DailyCheckInResult? result = await _showCheckInDialog(
+      context,
+      wellnessScore: wellnessScore,
+    );
+
+    if (result == null) return null;
+
+    final String mood = result.mood;
+    final String checkInId = result.checkInId;
+
+    if (!context.mounted) return mood;
+
+    if (Supabase.instance.client.auth.currentUser?.id != accountId) {
+      return null;
+    }
+
+    // Mood is already saved.
+    // Four-hour cooldown has already started.
+
+    // 3. Calm and Okay do not require screening.
+
+    if (!kScreeningMoods.contains(mood)) {
+      return mood;
+    }
+
+    // 4. Initialize the matching questionnaire.
+
+    String? screeningId;
+
+    try {
+      screeningId = await ManualScreening.startForMoodWithId(mood);
+    } catch (_) {
+      screeningId = null;
+    }
+
+    if (!context.mounted) return mood;
+
+    if (Supabase.instance.client.auth.currentUser?.id != accountId) {
+      return null;
+    }
+
+    // 5. Handle screening initialization failure.
+
+    if (screeningId == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Your mood was saved, but the screening '
+            'could not be started.',
+          ),
+        ),
+      );
+
+      return mood;
+    }
+
+    // 6. Link the screening to the saved check-in.
+
+    try {
+      await MoodService.linkScreening(
+        checkInId: checkInId,
+        screeningId: screeningId,
+      );
+    } catch (_) {
+      if (!context.mounted) return mood;
+
+      if (Supabase.instance.client.auth.currentUser?.id != accountId) {
+        return null;
+      }
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Screening started, but its check-in '
+            'reference could not be saved.',
+          ),
+        ),
+      );
+
+      // Continue to the questionnaire even if
+      // the tracking reference could not be saved.
+    }
+
+    if (!context.mounted) return mood;
+
+    if (Supabase.instance.client.auth.currentUser?.id != accountId) {
+      return null;
+    }
+
+    // 7. Open questionnaire directly.
+    // No PAT or chatbot conversation.
+
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ScreeningScreen(screeningId: screeningId!),
+      ),
+    );
+
+    // 8. Return to dashboard.
+
+    return mood;
+  } catch (_) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Unable to complete the check-in process. '
+            'Please try again.',
+          ),
+        ),
+      );
+    }
+
+    return null;
+  } finally {
+    _checkInFlowActive = false;
+  }
+}
+
+// =====================================================
+// DAILY CHECK-IN DIALOG
+// =====================================================
+
+Future<DailyCheckInResult?> _showCheckInDialog(
+  BuildContext context, {
+  required int? wellnessScore,
 }) {
-  return showGeneralDialog<String>(
+  return showGeneralDialog<DailyCheckInResult>(
     context: context,
-    barrierDismissible: true, // tap outside to close
+    barrierDismissible: false,
     barrierLabel: 'Close',
     barrierColor: const Color(0x33000000),
     transitionDuration: const Duration(milliseconds: 250),
@@ -36,7 +218,6 @@ Future<String?> showDailyCheckIn(
       return AnimatedBuilder(
         animation: curved,
         builder: (context, _) {
-          // Blur grows while the pop up opens
           return BackdropFilter(
             filter: ImageFilter.blur(
               sigmaX: 8 * curved.value,
@@ -56,17 +237,23 @@ Future<String?> showDailyCheckIn(
   );
 }
 
-class DailyCheckInPopup extends StatefulWidget {
-  // Score shown in the ring (comes from the dashboard)
-  final int wellnessScore;
+// =====================================================
+// DAILY CHECK-IN POPUP
+// =====================================================
 
-  const DailyCheckInPopup({super.key, this.wellnessScore = 70});
+class DailyCheckInPopup extends StatefulWidget {
+  final int? wellnessScore;
+
+  const DailyCheckInPopup({super.key, this.wellnessScore});
 
   @override
   State<DailyCheckInPopup> createState() => _DailyCheckInPopupState();
 }
 
-// One emotion option
+// =====================================================
+// CHECK-IN OPTION MODEL
+// =====================================================
+
 class CheckInOption {
   final String label;
   final IconData icon;
@@ -74,34 +261,67 @@ class CheckInOption {
   const CheckInOption(this.label, this.icon);
 }
 
+// =====================================================
+// DAILY CHECK-IN POPUP STATE
+// =====================================================
+
 class _DailyCheckInPopupState extends State<DailyCheckInPopup> {
-  // The emotions the user can tap
   static const List<CheckInOption> options = [
     CheckInOption('Calm', Icons.sentiment_satisfied_alt),
-    CheckInOption('Okay', Icons.sentiment_very_satisfied),
-    CheckInOption('Tired', Icons.sentiment_neutral),
+    CheckInOption('Okay', Icons.sentiment_neutral),
+    CheckInOption('Anxious', Icons.psychology_outlined),
+    CheckInOption('Sad', Icons.sentiment_very_dissatisfied),
     CheckInOption('Stressed', Icons.sentiment_dissatisfied),
   ];
 
-  // null = nothing selected yet
   String? selected;
+
+  final TextEditingController noteController = TextEditingController();
+
+  bool saving = false;
+
+  String? errorText;
+
+  late final String? _accountId;
+
+  @override
+  void initState() {
+    super.initState();
+
+    _accountId = Supabase.instance.client.auth.currentUser?.id;
+  }
+
+  @override
+  void dispose() {
+    noteController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: Colors.transparent,
-      child: Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: buildCard(),
+    return PopScope(
+      canPop: !saving,
+      child: Material(
+        color: Colors.transparent,
+        child: Center(
+          child: SingleChildScrollView(
+            padding: EdgeInsets.fromLTRB(
+              20,
+              20,
+              20,
+              MediaQuery.of(context).viewInsets.bottom + 20,
+            ),
+            child: buildCard(),
+          ),
         ),
       ),
     );
   }
 
-  // ---------------------------------------------------
-  // POP UP CARD: title, ring, emotion buttons and save
-  // ---------------------------------------------------
+  // ===================================================
+  // POPUP CARD
+  // ===================================================
+
   Widget buildCard() {
     return Container(
       width: double.infinity,
@@ -121,7 +341,8 @@ class _DailyCheckInPopupState extends State<DailyCheckInPopup> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Top row: "Daily Check In" pill + close button
+          // DAILY CHECK-IN LABEL AND CLOSE BUTTON
+
           Row(
             children: [
               Container(
@@ -142,16 +363,19 @@ class _DailyCheckInPopupState extends State<DailyCheckInPopup> {
                   ),
                 ),
               ),
+
               const Spacer(),
+
               GestureDetector(
-                onTap: () => Navigator.pop(context),
+                onTap: saving ? null : () => Navigator.pop(context),
                 child: const Icon(Icons.close, size: 24, color: Colors.white),
               ),
             ],
           ),
+
           const SizedBox(height: 16),
 
-          // Text on the left, ring on the right
+          // TEXT AND MOOD SCORE RING
           Row(
             children: [
               const Expanded(
@@ -167,37 +391,43 @@ class _DailyCheckInPopupState extends State<DailyCheckInPopup> {
                         color: Colors.white,
                       ),
                     ),
+
                     SizedBox(height: 8),
+
                     Text(
-                      'Small check-ins help HUG understand your patterns.',
+                      'Small check-ins help HUG '
+                      'understand your patterns.',
                       style: TextStyle(fontSize: 11, color: Colors.white),
                     ),
                   ],
                 ),
               ),
+
               const SizedBox(width: 12),
+
               SizedBox(
                 width: 92,
                 height: 92,
                 child: CustomPaint(
                   painter: WellnessRingPainter(
-                    progress: widget.wellnessScore / 100,
+                    progress: (widget.wellnessScore ?? 0) / 100,
                   ),
                   child: Center(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Text(
-                          '${widget.wellnessScore}',
+                          widget.wellnessScore?.toString() ?? '--',
                           style: const TextStyle(
                             fontSize: 26,
                             fontWeight: FontWeight.w700,
                             color: kStarYellow,
                           ),
                         ),
+
                         const Text(
-                          'Wellness',
-                          style: TextStyle(fontSize: 11, color: kStarYellow),
+                          'Mood Score',
+                          style: TextStyle(fontSize: 10, color: kStarYellow),
                         ),
                       ],
                     ),
@@ -206,40 +436,86 @@ class _DailyCheckInPopupState extends State<DailyCheckInPopup> {
               ),
             ],
           ),
+
           const SizedBox(height: 22),
 
-          // The emotion options
+          // EMOTION OPTIONS
           Row(
             children: [
               for (int i = 0; i < options.length; i++) ...[
                 if (i > 0) const SizedBox(width: 8),
+
                 Expanded(child: buildOption(options[i])),
               ],
             ],
           ),
+
           const SizedBox(height: 16),
 
+          // OPTIONAL NOTE
+          buildNoteField(),
+
+          const SizedBox(height: 12),
+
+          // COOLDOWN INFORMATION
+          const Row(
+            children: [
+              Icon(Icons.access_time, color: Colors.white, size: 15),
+
+              SizedBox(width: 6),
+
+              Expanded(
+                child: Text(
+                  'You can check in once every 4 hours.',
+                  style: TextStyle(fontSize: 11, color: Colors.white),
+                ),
+              ),
+            ],
+          ),
+
+          // ERROR MESSAGE
+          if (errorText != null) ...[
+            const SizedBox(height: 8),
+
+            Text(
+              errorText!,
+              style: const TextStyle(
+                fontSize: 11,
+                color: Colors.white,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+
+          const SizedBox(height: 16),
+
+          // SAVE BUTTON
           buildSaveButton(),
         ],
       ),
     );
   }
 
-  // One tappable emotion button
+  // ===================================================
+  // EMOTION OPTION BUTTON
+  // ===================================================
+
   Widget buildOption(CheckInOption option) {
     final bool isSelected = selected == option.label;
 
     return Material(
-      // Selected = white, not selected = see-through white
       color: isSelected ? Colors.white : const Color(0x33FFFFFF),
       borderRadius: BorderRadius.circular(16),
       child: InkWell(
         borderRadius: BorderRadius.circular(16),
-        onTap: () {
-          setState(() {
-            selected = option.label;
-          });
-        },
+        onTap: saving
+            ? null
+            : () {
+                setState(() {
+                  selected = option.label;
+                  errorText = null;
+                });
+              },
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 12),
           child: Column(
@@ -249,7 +525,9 @@ class _DailyCheckInPopupState extends State<DailyCheckInPopup> {
                 size: 30,
                 color: isSelected ? kCoral : Colors.white,
               ),
+
               const SizedBox(height: 6),
+
               FittedBox(
                 fit: BoxFit.scaleDown,
                 child: Text(
@@ -268,29 +546,118 @@ class _DailyCheckInPopupState extends State<DailyCheckInPopup> {
     );
   }
 
-  // ---------------------------------------------------
-  // SAVE BUTTON: sends the chosen emotion back to the dashboard
-  // ---------------------------------------------------
+  // ===================================================
+  // OPTIONAL NOTE FIELD
+  // ===================================================
+
+  Widget buildNoteField() {
+    return TextField(
+      controller: noteController,
+      enabled: !saving,
+      maxLength: 200,
+      minLines: 1,
+      maxLines: 2,
+      style: const TextStyle(fontSize: 13, color: Colors.black),
+      decoration: InputDecoration(
+        hintText: 'Optional: what happened?',
+        hintStyle: const TextStyle(fontSize: 12, color: Colors.black45),
+        counterText: '',
+        filled: true,
+        fillColor: Colors.white,
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 14,
+          vertical: 12,
+        ),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(16),
+          borderSide: BorderSide.none,
+        ),
+      ),
+    );
+  }
+
+  // ===================================================
+  // SAVE CHECK-IN TO SUPABASE
+  // ===================================================
+
+  Future<void> saveCheckIn() async {
+    if (selected == null || saving) return;
+
+    final String selectedMood = selected!;
+
+    if (_accountId == null ||
+        Supabase.instance.client.auth.currentUser?.id != _accountId) {
+      setState(() {
+        errorText =
+            'Your account changed. Please reopen '
+            'Daily Check In.';
+      });
+
+      return;
+    }
+
+    setState(() {
+      saving = true;
+      errorText = null;
+    });
+
+    try {
+      final String checkInId = await MoodService.saveCheckIn(
+        mood: selectedMood,
+        note: noteController.text,
+      );
+
+      if (!mounted) return;
+
+      setState(() {
+        saving = false;
+      });
+
+      if (Supabase.instance.client.auth.currentUser?.id != _accountId) {
+        Navigator.pop(context);
+        return;
+      }
+
+      Navigator.pop(
+        context,
+        DailyCheckInResult(checkInId: checkInId, mood: selectedMood),
+      );
+    } on MoodCooldownException catch (e) {
+      if (!mounted) return;
+
+      setState(() {
+        saving = false;
+        errorText = e.toString();
+      });
+    } catch (_) {
+      if (!mounted) return;
+
+      setState(() {
+        saving = false;
+        errorText = 'Could not save. Please try again.';
+      });
+    }
+  }
+
+  // ===================================================
+  // SAVE CHECK-IN BUTTON
+  // ===================================================
+
   Widget buildSaveButton() {
-    final bool canSave = selected != null;
+    final bool canSave = selected != null && !saving;
 
     return Material(
       color: canSave ? Colors.white : const Color(0x33FFFFFF),
       borderRadius: BorderRadius.circular(16),
       child: InkWell(
         borderRadius: BorderRadius.circular(16),
-        onTap: canSave
-            ? () {
-                // TODO: save the check-in to the database here
-                Navigator.pop(context, selected);
-              }
-            : null,
+        onTap: canSave ? saveCheckIn : null,
         child: SizedBox(
           width: double.infinity,
           height: 48,
           child: Center(
             child: Text(
-              'Save Check-In',
+              saving ? 'Saving...' : 'Save Check-In',
               style: TextStyle(
                 fontSize: 14,
                 fontWeight: FontWeight.w700,

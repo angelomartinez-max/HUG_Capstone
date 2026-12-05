@@ -141,11 +141,7 @@ class _ChatbotScreenState extends State<ChatbotScreen> {
       checkFailed = false;
     });
     try {
-      final ping = await screeningService.ping();
-      if (!validOwner) return;
-      final sessions = ping['test_access'] == true
-          ? await screeningService.getActiveSessions()
-          : <Map<String, dynamic>>[];
+      final sessions = await screeningService.getActiveSessions();
       if (!validOwner) return;
       setState(() {
         activeSessions = sessions;

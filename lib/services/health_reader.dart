@@ -178,7 +178,7 @@ class HealthReader {
       final bpm = _number(p);
       if (bpm <= 0) continue;
       hr.add(_Sample(p.dateFrom, bpm));
-      sources.add('${p.sourceName}');
+      sources.add(p.sourceName);
       if (latestHr == null || p.dateFrom.isAfter(latestHr)) {
         latestHr = p.dateFrom;
       }

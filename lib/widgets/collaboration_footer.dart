@@ -1,7 +1,6 @@
 // Hug - footer shown on the bottom of the screens
 
-import 'package:flutter/material.dart';
-import '../constants/colors.dart';
+import 'package:material_ui/material_ui.dart';
 
 class CollaborationFooter extends StatelessWidget {
   const CollaborationFooter({super.key});

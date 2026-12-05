@@ -117,4 +117,83 @@ class HealthService {
     points.sort((a, b) => b.dateTo.compareTo(a.dateTo));
     return points.first;
   }
+
+    /// Total sleep duration for last night.
+  Future<Duration?> latestSleepDuration() async {
+    await _ensureConfigured();
+
+    final now = DateTime.now();
+
+    final windowStart = DateTime(
+      now.year,
+      now.month,
+      now.day - 1,
+      18,
+    );
+
+    final windowEnd = DateTime(
+      now.year,
+      now.month,
+      now.day,
+      14,
+    );
+
+    final endTime = now.isBefore(windowEnd) ? now : windowEnd;
+
+    final points = await _health.getHealthDataFromTypes(
+      types: [
+        HealthDataType.SLEEP_SESSION,
+        HealthDataType.SLEEP_ASLEEP,
+        HealthDataType.SLEEP_LIGHT,
+        HealthDataType.SLEEP_DEEP,
+        HealthDataType.SLEEP_REM,
+      ],
+      startTime: windowStart,
+      endTime: endTime,
+    );
+
+    final validPoints = points.where((p) {
+      return p.dateTo.isAfter(windowStart) &&
+          !p.dateTo.isAfter(endTime) &&
+          p.dateTo.isAfter(p.dateFrom);
+    }).toList();
+
+    final stages = validPoints.where((p) {
+      return p.type != HealthDataType.SLEEP_SESSION;
+    }).toList();
+
+    final sessions = validPoints.where((p) {
+      return p.type == HealthDataType.SLEEP_SESSION;
+    }).toList();
+
+    final spans = stages.isNotEmpty ? stages : sessions;
+
+    if (spans.isEmpty) return null;
+
+    spans.sort((a, b) => a.dateFrom.compareTo(b.dateFrom));
+
+    DateTime currentStart = spans.first.dateFrom;
+    DateTime currentEnd = spans.first.dateTo;
+
+    int totalSeconds = 0;
+
+    for (final span in spans.skip(1)) {
+      if (span.dateFrom.isAfter(currentEnd)) {
+        totalSeconds +=
+            currentEnd.difference(currentStart).inSeconds;
+
+        currentStart = span.dateFrom;
+        currentEnd = span.dateTo;
+      } else if (span.dateTo.isAfter(currentEnd)) {
+        currentEnd = span.dateTo;
+      }
+    }
+
+    totalSeconds +=
+        currentEnd.difference(currentStart).inSeconds;
+
+    if (totalSeconds <= 0) return null;
+
+    return Duration(seconds: totalSeconds);
+  }
 }

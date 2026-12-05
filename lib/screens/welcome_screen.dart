@@ -3,7 +3,6 @@
 import 'package:material_ui/material_ui.dart';
 import '../constants/colors.dart';
 import '../widgets/collaboration_footer.dart';
-import '../widgets/welcome_star_painter.dart';
 import 'login_screen.dart';
 import 'signup_screen.dart';
 
